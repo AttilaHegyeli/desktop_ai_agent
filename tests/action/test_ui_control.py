@@ -529,12 +529,17 @@ class TestWebPages(Case):
                 raise page_control.HandOverFailed("no web page")
             return list(PAGE), {"area": "page", "page": "YouTube", "count": len(PAGE), "elements": "..."}
 
+        def click_page(el, button, double, check_code=True, name_word="", approved=None):
+            if name_word:  # the real one asks the user (tests/action/test_confirm.py)
+                raise PermissionError(f"'{el.name}' looks risky ('{name_word}')")
+            self.code_checks.append(check_code)
+            self.page_calls.append(("click", el.ref, button, double))
+            return {"clicked": el.name, "page": "YouTube"}
+
         patches = [
             mock.patch.object(ui_control, "_browser_kind", side_effect=lambda hwnd: self.kind),
             mock.patch.object(ui_control, "_list_page", side_effect=list_page),
-            mock.patch.object(page_control, "click", side_effect=lambda el, button, double, check_code=True: (
-                self.code_checks.append(check_code)
-                or self.page_calls.append(("click", el.ref, button, double)) or {"clicked": el.name, "page": "YouTube"})),
+            mock.patch.object(page_control, "click", side_effect=click_page),
             mock.patch.object(page_control, "type_into", side_effect=lambda el, text, submit: (
                 self.page_calls.append(("type", el.ref, text, submit)) or {"typed_into": el.name, "page": "YouTube"})),
             mock.patch.object(page_control, "highlight", side_effect=lambda el: (

@@ -8,6 +8,7 @@ import webbrowser
 from tkinter import scrolledtext, ttk
 from typing import Any, Callable
 
+from desktop_ai_agent.action.confirm import LATER, NeedsConfirmation
 from desktop_ai_agent.core.chat_client import ChatClient
 from desktop_ai_agent.input.hotkey import HoldKey
 from desktop_ai_agent.input.input_lock import InputLock
@@ -61,6 +62,7 @@ from desktop_ai_agent.output.tts import (
     tts_enabled,
 )
 from desktop_ai_agent.ui.call_banner import CallBanner
+from desktop_ai_agent.ui.confirm_dialog import ask_on_ui_thread
 from desktop_ai_agent.ui.event_format import format_event
 from desktop_ai_agent.ui.hand_overlay import HandOverlay
 from desktop_ai_agent.ui.qr_dialog import QrUnavailable, show_qr
@@ -919,7 +921,7 @@ class LauncherApp:
                 # Honor saved selection; missing API key falls back inside router.
                 want = selected_id(self.setup, local_model=session.base_model)
                 router.set_selection(want, reset=True)
-                agent = AgentService.create_with_router(router)
+                agent = AgentService.create_with_router(router, ask_click=self._ask_click)
                 self.root.after(0, self._set_router, router)
                 self.root.after(0, self._set_agent, agent)
                 self.root.after(0, self._set_chat_ready, True, chat)
@@ -937,6 +939,20 @@ class LauncherApp:
                 self.root.after(0, self._set_busy, False)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _ask_click(self, need: NeedsConfirmation) -> str:
+        """May the agent do this risky click? Called on the agent's thread.
+
+        During a phone call nobody can click a popup (input is locked), so the question
+        goes straight to the chat, which the phone hears.
+        """
+        if self._call_active():
+            return LATER
+        return ask_on_ui_thread(
+            self.root,
+            need.question,
+            lambda: self._agent is not None and self._agent.stopping,
+        )
 
     def _set_router(self, router: CoreRouter | None) -> None:
         self._router = router

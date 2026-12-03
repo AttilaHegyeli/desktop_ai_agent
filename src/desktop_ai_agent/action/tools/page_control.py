@@ -42,6 +42,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from desktop_ai_agent.action.confirm import NeedsConfirmation
 from desktop_ai_agent.action.tools import browser_session
 from desktop_ai_agent.action.tools.web_open import check_url
 from desktop_ai_agent.input.element_ranking import fold, scores
@@ -553,19 +554,32 @@ def read(
 
 # ---- acting ------------------------------------------------------------------------
 
-def click(el: PageElement, button: str = "left", double: bool = False, check_code: bool = True) -> dict[str, Any]:
-    """Click a page element. Refused when its page code says it sends, submits, deletes,
-    buys or logs out (whatever the page's language). `check_code` is False only for a
-    cookie button the user already answered about (consent forms submit)."""
+def click(
+    el: PageElement,
+    button: str = "left",
+    double: bool = False,
+    check_code: bool = True,
+    name_word: str = "",
+    approved: NeedsConfirmation | None = None,
+) -> dict[str, Any]:
+    """Click a page element. A risky one needs the user's yes: `name_word` (found in its
+    name by the caller) or page code that says it sends, submits, deletes, buys or logs
+    out (whatever the page's language). `check_code` is False only for a cookie button
+    the user already answered about (consent forms submit). `approved` is the question
+    the user said yes to; it holds only on the same page, element and risky word."""
 
     def work(live: Any) -> tuple[str, str, bool]:
         page = _page_of(live, el)
         loc = _locate(page, el)
-        word = code_risk(loc) if check_code else ""
-        if word:
-            raise PermissionError(
-                f"'{el.name}' looks risky (its page code says '{word}'). Do not click it: ask the user "
-                "to do this themselves."
+        if approved is not None and page_address(page.url) != approved.address:
+            raise LookupError(f"The page changed after you were asked, so '{el.name}' was not clicked.")
+        word = name_word or (code_risk(loc) if check_code else "")
+        if word and not (approved is not None and approved.covers(el.name, word)):
+            reason = f"'{word}'" if name_word else f"its page code says '{word}'"
+            raise NeedsConfirmation(
+                el.name, word, host_of(page.url),
+                f"'{el.name}' looks risky ({reason}). Do not click it: ask the user to do this themselves.",
+                target=el, address=page_address(page.url),
             )
         before = live.pages()
 
@@ -618,7 +632,7 @@ def type_into(el: PageElement, text: str, submit: bool = False) -> dict[str, Any
         if submit and not search:
             raise ValueError(
                 f"submit (Enter) works only in search fields, and '{el.name}' is not one. Call type_text "
-                "without submit and tell the user the text is ready to send."
+                "without submit; to send it, click the send button if the user asked you to."
             )
         kind = info.get("kind")
 

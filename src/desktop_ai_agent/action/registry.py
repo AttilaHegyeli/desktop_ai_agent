@@ -446,8 +446,9 @@ def build_default_registry() -> ActionRegistry:
                 name="click",
                 description=(
                     "Click one element from the latest list_elements result, by its number (on a "
-                    "web page it clicks inside the page). Only click what the user asked for. After "
-                    "a click the list is cleared: call list_elements again before any further mouse action."
+                    "web page it clicks inside the page). Only click what the user asked for; for risky "
+                    "ones (send, delete, buy) the app asks the user first. After a click the list is "
+                    "cleared: call list_elements again before any further mouse action."
                 ),
                 risk=Risk.MEDIUM,
                 params=(
