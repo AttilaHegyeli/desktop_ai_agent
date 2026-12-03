@@ -52,6 +52,7 @@ from desktop_ai_agent.input.page_elements import (
     clean_name,
     find_snippets,
     format_page_list,
+    nearby_refs,
     page_elements,
     parse_snapshot,
     short,
@@ -60,6 +61,7 @@ from desktop_ai_agent.input.page_elements import (
 from desktop_ai_agent.input.site_pages import ELEMENT_FACTS_JS, HEADING_KIND, facts_by_box, marked_refs
 
 MAX_LISTED = 60
+MAX_NEAR = 45  # elements around the last typed field that are listed early (below MAX_LISTED)
 PART_CHARS = 1500  # about 375 tokens per browser_read part
 ACTION_TIMEOUT_MS = 5000
 SNAPSHOT_TIMEOUT_MS = 10000
@@ -96,6 +98,7 @@ class _TabMemory:
     last_refs: frozenset[str] = frozenset()  # references in the previous list
     fresh: frozenset[str] = frozenset()  # appeared after the last click/typing: listed first
     changed_by: str = ""  # "click" / "typing" since the previous list, else ""
+    typed: tuple[str, ...] = ()  # fields typed into, newest first
 
 
 _memory: dict[int, _TabMemory] = {}  # tab key -> memory
@@ -325,19 +328,35 @@ def _where(el: PageElement) -> dict[str, Any]:
     return {"position": {"x": el.click_at[0], "y": el.click_at[1]}} if el.click_at else {}
 
 
-# Is this element (or what it sits in, 4 levels up) an action that changes something,
-# going by its page code? Names on the page are in the site's language ("Küldés"), but
-# ids, classes, form actions and link paths are written in English (id="submit-button").
-# Also: a submit button of a form that is not a search, and a Ctrl+Enter shortcut hint
-# (Gmail's send). Returns the word that matched, or ''. Fixed text, no model input.
-RISK_JS = """el => {
+# The nodes a click at point `at` reaches: those inside the element that cover the point
+# (found by their boxes, so a popup lying on top changes nothing), the element itself.
+# `at` is from the element's top-left; null = its centre.
+_AT_POINT_JS = """
+  const box = el.getBoundingClientRect();
+  const x = box.left + (at ? at.x : box.width / 2), y = box.top + (at ? at.y : box.height / 2);
+  const inside = Array.from(el.querySelectorAll('*')).filter(node => {
+    const r = node.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+  });
+"""
+
+# Is what a click here reaches (or what the element sits in, 3 levels up) an action that
+# changes something, going by its page code? Names on the page are in the site's language
+# ("Küldés"), but ids, classes, form actions and link paths are written in English
+# (id="submit-button"). Also: a submit button of a form that is not a search, and a
+# Ctrl+Enter shortcut hint (Gmail's send). The element may only WRAP that button, so the
+# inside is checked too. Returns the word that matched, or ''. Fixed text, no model input.
+RISK_JS = """(el, at) => {""" + _AT_POINT_JS + """
   const risky = new Set(['submit', 'send', 'publish', 'delete', 'remove', 'unsubscribe', 'purchase',
                          'checkout', 'buy', 'logout', 'signout', 'logoff']);
   const words = text => String(text || '').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/);
   const leaving = /(sign|log)[-_ ]?(out|off)/i;
-  const shortcut = /(ctrl|cmd|\\u2318)\\s*[-+]?\\s*enter/i;
-  let node = el;
-  for (let depth = 0; node && node.nodeType === 1 && depth < 4; depth++, node = node.parentElement) {
+  const shortcut = /(ctrl|cmd|\\u2318)\\s*[-+\\u2010-\\u2015]?\\s*enter/i;
+  const nodes = inside.slice();
+  for (let node = el, depth = 0; node && node.nodeType === 1 && depth < 4; depth++, node = node.parentElement) {
+    nodes.push(node);
+  }
+  for (const node of nodes) {
     const path = node.tagName === 'A' ? (node.getAttribute('href') || '').split(/[?#]/)[0] : '';
     for (const value of [node.id, node.getAttribute('name'), node.getAttribute('class'),
                          node.getAttribute('data-testid'), node.getAttribute('action'),
@@ -350,24 +369,56 @@ RISK_JS = """el => {
       if (shortcut.test(value || '')) return 'send (Ctrl+Enter)';
     }
   }
-  const form = el.form || el.closest('form');
-  const submits = (el.tagName === 'BUTTON' && (el.getAttribute('type') || 'submit').toLowerCase() === 'submit')
-    || (el.tagName === 'INPUT' && ['submit', 'image'].includes(el.type));
-  if (form && submits) {
-    const hint = [form.getAttribute('role'), form.getAttribute('action'), form.id, form.getAttribute('class')].join(' ');
-    if (!/search|query|results/i.test(hint) && !form.querySelector('input[type=search], [role=searchbox]')) return 'submit';
+  for (const node of [el].concat(inside)) {
+    const form = node.form || node.closest('form');
+    const submits = (node.tagName === 'BUTTON' && (node.getAttribute('type') || 'submit').toLowerCase() === 'submit')
+      || (node.tagName === 'INPUT' && ['submit', 'image'].includes(node.type));
+    if (form && submits) {
+      const hint = [form.getAttribute('role'), form.getAttribute('action'), form.id, form.getAttribute('class')].join(' ');
+      if (!/search|query|results/i.test(hint) && !form.querySelector('input[type=search], [role=searchbox]')) return 'submit';
+    }
   }
   return '';
 }"""
 
+# The name of a button or other control inside the element that a click here would press.
+CONTROL_JS = """(el, at) => {""" + _AT_POINT_JS + """
+  const control = inside.find(node => node.matches(
+    'button, input, select, [role=button], [role=menuitem], [role=checkbox], [role=tab]'));
+  if (!control) return '';
+  const name = control.getAttribute('aria-label') || control.getAttribute('data-tooltip')
+    || control.getAttribute('title') || control.textContent || control.tagName;
+  return name.trim().slice(0, 60) || control.tagName.toLowerCase();
+}"""
 
-def code_risk(loc: Any) -> str:
-    """The risky word in an element's page code ('' when none, or when it cannot be read)."""
+UNREADABLE = "unreadable page code"
+
+
+def _point(el: PageElement) -> dict[str, int] | None:
+    return {"x": el.click_at[0], "y": el.click_at[1]} if el.click_at else None
+
+
+def code_risk(loc: Any, at: dict[str, int] | None = None) -> str:
+    """The risky word in the page code a click would reach ('' when none). Code that
+    cannot be read counts as risky, so a failed check never lets a click through."""
     try:
-        word = loc.evaluate(RISK_JS)
-    except Exception:  # noqa: BLE001 - gone: the click itself reports that
-        return ""
+        word = loc.evaluate(RISK_JS, at)
+    except Exception:  # noqa: BLE001
+        return UNREADABLE
     return word if isinstance(word, str) else ""
+
+
+def _check_container(loc: Any, el: PageElement) -> None:
+    """A row is clicked in its middle: refuse when that would press a control inside it
+    (a compose toolbar row opened Gmail's picture inserter)."""
+    if el.type != "Row":
+        return
+    control = loc.evaluate(CONTROL_JS, _point(el))
+    if control:
+        raise ValueError(
+            f"Element {el.id} is a whole row; clicking it would press '{control}' inside it. "
+            "Click the listed button you mean instead."
+        )
 
 
 def _act(el: PageElement, action: Callable[[], None]) -> None:
@@ -436,15 +487,19 @@ def _number(found: list[PageElement], key: int, url: str) -> tuple[list[PageElem
     return numbered, new, memory, had_previous
 
 
-def order_elements(elements: list[PageElement], request: str, new: set[str]) -> list[PageElement]:
-    """New since the last list first, then request matches, then on screen (text fields
+def order_elements(
+    elements: list[PageElement], request: str, new: set[str], near: frozenset[str] = frozenset()
+) -> list[PageElement]:
+    """New since the last list first, then what is around the last typed field (`near`: a
+    compose window's Send button comes last on the page, and its name need not be in the
+    user's language), then request matches, then on screen (text fields
     before the rest: a long page's comment box must not be cut off by video links), then
     page order."""
     totals = scores(request, (el.name for el in elements))
     rank = sorted(
         range(len(elements)),
         key=lambda i: (
-            elements[i].ref not in new, -totals[i], bool(elements[i].where),
+            elements[i].ref not in new, elements[i].ref not in near, -totals[i], bool(elements[i].where),
             elements[i].type not in TEXT_TYPES, i,
         ),
     )
@@ -483,7 +538,10 @@ def list_page(
     memory.last_refs = current
     changes_only = bool(changed_by and had_previous and new)
     pool = [el for el in numbered if el.ref in new] if changes_only else numbered
-    shown = order_elements(pool, request, set(memory.fresh))[:MAX_LISTED]
+    # The newest typed field still there (a field's reference can change with its text).
+    typed = next((ref for ref in memory.typed if ref in current), "")
+    near = nearby_refs(parse_snapshot(snapshot), typed, set(current), MAX_NEAR) if typed else frozenset()
+    shown = order_elements(pool, request, set(memory.fresh), near)[:MAX_LISTED]
     result: dict[str, Any] = {
         "area": "page",
         "page": short(clean_name(title), 80),
@@ -573,7 +631,7 @@ def click(
         loc = _locate(page, el)
         if approved is not None and page_address(page.url) != approved.address:
             raise LookupError(f"The page changed after you were asked, so '{el.name}' was not clicked.")
-        word = name_word or (code_risk(loc) if check_code else "")
+        word = name_word or (code_risk(loc, _point(el)) if check_code else "")
         if word and not (approved is not None and approved.covers(el.name, word)):
             reason = f"'{word}'" if name_word else f"its page code says '{word}'"
             raise NeedsConfirmation(
@@ -581,6 +639,8 @@ def click(
                 f"'{el.name}' looks risky ({reason}). Do not click it: ask the user to do this themselves.",
                 target=el, address=page_address(page.url),
             )
+        if approved is None:
+            _check_container(loc, el)
         before = live.pages()
 
         def press() -> None:
@@ -656,13 +716,17 @@ def type_into(el: PageElement, text: str, submit: bool = False) -> dict[str, Any
 
     title, url, key = _call(work)
     _changed(key, "typing")
+    memory = _memory.get(key)
+    if memory is not None:
+        memory.typed = (el.ref, *memory.typed)[:5]
     return {
         "typed_into": el.name,
         "type": el.type,
         "characters": len(text),
         "page": short(clean_name(title), 80),
         "note": "Enter was pressed: the search ran." if submit
-        else "Text entered; Enter was not pressed. Tell the user the text is ready to send.",
+        else "Text entered; Enter was not pressed. If the user asked you to send it, click the send "
+        "button; otherwise tell them it is ready.",
     }
 
 

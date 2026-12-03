@@ -84,4 +84,5 @@ class TestRiskyClicks(unittest.TestCase):
         self.assertIn("You never log in", SYSTEM_PROMPT)
         self.assertIn("only when the user asked for exactly that", SYSTEM_PROMPT)
         self.assertIn("the app asks them to confirm", SYSTEM_PROMPT)
-        self.assertIn("if they did not ask you to send it", SYSTEM_PROMPT)
+        self.assertIn("writing or composing is not sending", SYSTEM_PROMPT)
+        self.assertIn("do not click other things to look for it", SYSTEM_PROMPT)

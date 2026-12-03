@@ -273,6 +273,27 @@ def _where(box: tuple[float, float, float, float] | None, viewport_height: float
     return ""
 
 
+def nearby_refs(nodes: list[SnapNode], ref: str, element_refs: set[str], limit: int) -> frozenset[str]:
+    """The elements around node `ref`: everything in the largest box around it (its form,
+    its compose window) that holds at most `limit` of `element_refs`. Empty when `ref` is
+    not on the page. Uses only the page's structure, so it works in any language."""
+    index = next((i for i, n in enumerate(nodes) if n.ref == ref), None)
+    near: set[str] = set()
+    while index is not None:
+        depth = nodes[index].depth
+        inside = {nodes[index].ref} & element_refs
+        j = index + 1
+        while j < len(nodes) and nodes[j].depth > depth:
+            if nodes[j].ref in element_refs:
+                inside.add(nodes[j].ref)
+            j += 1
+        if len(inside) > limit:
+            break
+        near = inside
+        index = nodes[index].parent
+    return frozenset(near)
+
+
 def page_elements(
     nodes: list[SnapNode],
     viewport_height: float | None = None,
