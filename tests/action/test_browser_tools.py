@@ -79,7 +79,7 @@ class TestHandlers(unittest.TestCase):
                 mock.patch.object(ui_control, "type_text", return_value={}) as type_text:
             handlers.click({"element": 2, "request": "yes accept"})
             handlers.type_text({"element": 1, "text": "lofi", "submit": True})
-        click.assert_called_once_with(2, "left", False, "yes accept")
+        click.assert_called_once_with(2, "left", False, "yes accept", None)
         type_text.assert_called_once_with(1, "lofi", True)
 
 

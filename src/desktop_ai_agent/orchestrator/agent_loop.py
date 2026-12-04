@@ -7,7 +7,9 @@ Stop conditions (so a confused model can't loop forever and burn tokens):
   - model answers without tool calls            -> "done"
   - an ends_turn action (provide_script) succeeds -> "done", text = its output as JSON
   - a result carries "final_reply" (a plain site map) -> "done", text = that reply
-  - user declines a high-risk step              -> "declined"
+  - user declines a high-risk step or a click   -> "declined"
+  - a risky click must be confirmed in the chat -> "done", text = the question
+A "yes" to that question is run here directly, without a model round.
   - too many consecutive failed rounds          -> "failed"
   - too many rounds overall                     -> "max_rounds"
   - the user pressed Stop                        -> "stopped"
@@ -21,7 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from desktop_ai_agent.action.executor import Executor, StepResult, plan_from_tool_calls
+from desktop_ai_agent.action.confirm import is_confirmation
+from desktop_ai_agent.action.executor import Executor, PendingClick, StepResult, plan_from_tool_calls
 from desktop_ai_agent.core.chat_client import ChatCancelled
 from desktop_ai_agent.core.openrouter_client import OpenRouterError
 from desktop_ai_agent.orchestrator.task_state import TaskState
@@ -638,6 +641,16 @@ def _run_round(
         state.vision = True
     _attach_screenshot_images(client, results)
 
+    asked = next((r for r in results if r.status == "confirm"), None)
+    if asked is not None:
+        # Code writes the question, so it names the real element and costs no model round.
+        text = f"{asked.output} Reply yes to confirm."
+        emit("final", text)
+        return TaskResult("done", text, state.round_no)
+
+    if stop_requested() and any(r.status == "declined" for r in results):
+        return _stopped(client, state.round_no)  # Stop closed the question
+
     if any(r.status == "declined" for r in results):
         return TaskResult(
             "declined", "A step needed your approval and was not approved.", state.round_no
@@ -674,6 +687,22 @@ def _run_round(
     return None
 
 
+def _run_confirmed(
+    client: Any, executor: Executor, pending: PendingClick, user_text: str, emit: EventFn
+) -> TaskResult:
+    """The user said yes in the chat: click now. No model round, no tokens."""
+    r = executor.run_pending(pending)
+    emit("result", r)
+    name = pending.need.name
+    if r.ok:
+        status, text = "done", f'Clicked "{name}".'
+    else:
+        status, text = "failed", f'"{name}" was not clicked: {r.error}'
+    client.add_user(f"{user_text}\n[The app handled this itself. {text}]")  # for later requests
+    emit("final", text)
+    return TaskResult(status, text, 0)
+
+
 def run_task(
     client: Any,  # core.chat_client.ChatClient (anything with add_user/chat/add_tool_result)
     executor: Executor,
@@ -690,6 +719,9 @@ def run_task(
 ) -> TaskResult:
     emit: EventFn = on_event or (lambda kind, data: None)
     stop_requested: StopFn = should_stop or (lambda: False)
+    pending = executor.take_pending()  # any other message than "yes" cancels it
+    if pending is not None and is_confirmation(user_text) and not stop_requested():
+        return _run_confirmed(client, executor, pending, user_text, emit)
     state = _start_task(client, executor, user_text, images, auto_screenshot, emit)
     tools = executor.registry.to_tools()  # what the model sees == what we enforce
 

@@ -79,7 +79,10 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TestWebDrafts(unittest.TestCase):
-    def test_comments_are_typed_never_sent(self):
-        self.assertIn("never log in, post, send, submit", SYSTEM_PROMPT)
-        self.assertIn("ready for them to send", SYSTEM_PROMPT)
+class TestRiskyClicks(unittest.TestCase):
+    def test_sending_only_when_asked_and_the_app_confirms(self):
+        self.assertIn("You never log in", SYSTEM_PROMPT)
+        self.assertIn("only when the user asked for exactly that", SYSTEM_PROMPT)
+        self.assertIn("the app asks them to confirm", SYSTEM_PROMPT)
+        self.assertIn("writing or composing is not sending", SYSTEM_PROMPT)
+        self.assertIn("do not click other things to look for it", SYSTEM_PROMPT)

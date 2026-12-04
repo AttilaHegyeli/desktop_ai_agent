@@ -3,6 +3,7 @@ list and the address bar are fakes: no real browser or window is touched."""
 import unittest
 from unittest import mock
 
+from desktop_ai_agent.input.page_elements import nearby_refs, page_elements, parse_snapshot
 from desktop_ai_agent.action.tools import browser_session as bs
 from desktop_ai_agent.action.tools import page_control as pc
 from desktop_ai_agent.input.page_elements import PageElement
@@ -74,7 +75,12 @@ class FakeLocator:
         if js == pc._FIELD_JS:
             return self.page.fields.get(self.ref, {"kind": "input", "empty": True})
         if js == pc.RISK_JS:
-            return self.page.risky.get(self.ref, "")
+            word = self.page.risky.get(self.ref, "")
+            if isinstance(word, Exception):
+                raise word
+            return word
+        if js == pc.CONTROL_JS:
+            return getattr(self.page, "controls", {}).get(self.ref, "")
         self.page.log.append(("highlight", self.ref, arg))
 
 
@@ -557,7 +563,40 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestNearTheTypedField(unittest.TestCase):
+    def test_the_compose_window_beats_a_long_page_before_it(self):
+        inbox = "\n".join(f'  - button "Mail {i}" [ref=m{i}] [box=0,{i},50,10]' for i in range(80))
+        snapshot = (
+            "- main [ref=a1]:\n" + inbox + "\n- generic [ref=a2]:\n"
+            '  - textbox "Subject" [ref=s1] [box=0,0,50,10]\n'
+            '  - button "K\\u00fcld\\u00e9s" [ref=send] [box=0,0,50,10]\n'
+        )
+        nodes = parse_snapshot(snapshot)
+        els = page_elements(nodes)
+        near = nearby_refs(nodes, "s1", {e.ref for e in els}, pc.MAX_NEAR)
+        self.assertEqual(near, {"s1", "send"})
+        shown = pc.order_elements(els, "send it", set(), near)[: pc.MAX_LISTED]
+        self.assertIn("send", [e.ref for e in shown])
+        without = pc.order_elements(els, "send it", set())[: pc.MAX_LISTED]
+        self.assertNotIn("send", [e.ref for e in without])  # the bug this fixes
+        self.assertEqual(nearby_refs(nodes, "gone", {e.ref for e in els}, pc.MAX_NEAR), frozenset())
+
+
 class TestPageCodeRisk(Case):
+    def test_code_that_cannot_be_read_counts_as_risky(self):
+        self.page.risky["e4"] = RuntimeError("detached")
+        with self.assertRaisesRegex(PermissionError, "unreadable page code"):
+            pc.click(self.element("e4", "Küldés"))
+        self.assertNotIn(("click", "e4", "left"), self.page.log)
+
+    def test_a_row_is_not_clicked_when_that_would_press_a_button_inside_it(self):
+        self.page.controls = {"e4": "Attach"}
+        with self.assertRaisesRegex(ValueError, "would press 'Attach'"):
+            pc.click(self.element("e4", "Formatting", "Row"))
+        self.assertNotIn(("click", "e4", "left"), self.page.log)
+        pc.click(self.element("e4", "Wrapper", "Button"))  # only rows are refused
+        self.assertIn(("click", "e4", "left"), self.page.log)
+
     def test_a_risky_button_is_not_clicked_whatever_its_name(self):
         self.page.risky["e4"] = "submit"
         with self.assertRaisesRegex(PermissionError, "page code says 'submit'"):

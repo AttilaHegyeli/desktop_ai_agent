@@ -16,7 +16,8 @@ Absolute-coordinate helpers live in ``pointer_control`` (hand / sensors).
 Safety (shared with pointer_control via mouse_safety):
   - after a click the element list is cleared
   - click rate limits and emergency corner stop
-  - risky element names refused; type_text presses Enter only in web search fields
+  - a risky element is clicked only after the user says yes (``action/confirm.py``);
+    type_text presses Enter only in web search fields
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from desktop_ai_agent.action.confirm import NeedsConfirmation
 from desktop_ai_agent.action.tools import mouse_safety, mouse_win32, page_control
 from desktop_ai_agent.input.element_ranking import rank_by_request
 from desktop_ai_agent.input.page_elements import TEXT_TYPES as PAGE_TEXT_TYPES
@@ -121,7 +123,8 @@ def risky_word(name: str, web: bool = False) -> str | None:
 
     On a web page (`web`), "comment" in a placeholder name ("Add a comment...") is not
     risky: that only opens the box (owner, 2026-11-25: the agent may type a comment, the
-    user sends it). The send button itself is caught by page_control's page-code check.
+    user sends it). The send button itself is caught by page_control's page-code check,
+    which asks the user before clicking.
     """
     for match in _RISKY.finditer(name or ""):
         if web and match.group(0).casefold() == "comment" and _PLACEHOLDER.search(name):
@@ -251,6 +254,11 @@ def _resolve(element: int, monitors: list[Any]) -> UiElement | PageElement:
         raise LookupError(f"Element {element} is not in the latest list. Use a number from that list.")
     if isinstance(old, PageElement):
         return old  # page_control finds it again by its reference when it acts
+    return _find_again(element, old, monitors)
+
+
+def _find_again(element: int, old: UiElement, monitors: list[Any]) -> UiElement:
+    """Rescan the desktop for `old`, so we act where it is NOW."""
     fresh = match_element(old, _scan(_bounds(monitors)))
     if fresh is None:
         raise LookupError(
@@ -289,11 +297,19 @@ def move_mouse(element: int) -> dict[str, Any]:
     return {"moved_to": target.name, "type": target.type, "window": target.app, "x": x, "y": y}
 
 
-def click(element: int, button: str = "left", double: bool = False, request: str = "") -> dict[str, Any]:
+def click(
+    element: int,
+    button: str = "left",
+    double: bool = False,
+    request: str = "",
+    approved: NeedsConfirmation | None = None,
+) -> dict[str, Any]:
     """Move onto an element from the latest list and click it once (or double-click).
 
     A page element is clicked inside the page; ``request`` (the user's latest message)
-    decides whether a cookie / consent button may be pressed.
+    decides whether a cookie / consent button may be pressed. A risky element raises
+    ``NeedsConfirmation``; ``approved`` is that question after the user's yes. Its element
+    is then used (not the list, which may have aged while the user decided).
     """
     global _last, _cleared_by
     if button not in BUTTONS:
@@ -301,19 +317,30 @@ def click(element: int, button: str = "left", double: bool = False, request: str
     monitors = _monitors()
     _check_emergency_stop(monitors)
     now = _check_rate()
-    target = _resolve(element, monitors)
-    word = risky_word(target.name, web=isinstance(target, PageElement))
-    if word:
-        raise PermissionError(
-            f"'{target.name}' looks risky ('{word}'). Do not click it: ask the user to do this themselves."
-        )
+    if approved is None:
+        target = _resolve(element, monitors)
+    elif isinstance(approved.target, PageElement):
+        target = approved.target  # page_control finds it again by its reference
+    else:
+        _focus(approved.target)  # the question took the foreground
+        target = _find_again(element, approved.target, monitors)
+    word = risky_word(target.name, web=isinstance(target, PageElement)) or ""
     if isinstance(target, PageElement):
-        page_control.check_consent_click(target.name, request)
+        if approved is None:  # an approved click already passed this before it asked
+            page_control.check_consent_click(target.name, request)
         consent = page_control.consent_choice(target.name) is not None  # answered: its form may submit
-        result = page_control.click(target, button, double, check_code=not consent)
+        result = page_control.click(
+            target, button, double, check_code=not consent, name_word=word, approved=approved
+        )
         mouse_safety.record_click(now)
         _last, _cleared_by = None, "click"
         return result
+    if word and not (approved is not None and approved.covers(target.name, word)):
+        raise NeedsConfirmation(
+            target.name, word, target.app,
+            f"'{target.name}' looks risky ('{word}'). Do not click it: ask the user to do this themselves.",
+            target=target,
+        )
     x, y = target.center
     _set_cursor(x, y)
     _click(button, 2 if double else 1)
@@ -378,6 +405,21 @@ def type_text(element: int, text: str, submit: bool = False) -> dict[str, Any]:
         "characters": len(text),
         "note": "Text pasted; Enter was not pressed. Call list_elements again before the next mouse action.",
     }
+
+
+def _focus(element: UiElement) -> None:
+    """Bring an element's window back to the front (the taskbar and desktop need none)."""
+    if element.app not in ("taskbar", "desktop") and element.hwnd:
+        _bring_to_front(element.hwnd)
+
+
+def _bring_to_front(hwnd: int) -> None:  # pragma: no cover - needs Windows
+    from desktop_ai_agent.input.windows import bring_to_front
+
+    try:
+        bring_to_front(hwnd)
+    except OSError:
+        pass  # the rescan then fails to find the element, so nothing is clicked
 
 
 def _scan(bounds: tuple[int, int, int, int] | None) -> list[UiElement]:  # pragma: no cover

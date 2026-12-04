@@ -14,7 +14,7 @@ import threading
 from typing import Any, Callable
 
 from desktop_ai_agent.action.audit_log import AuditLog
-from desktop_ai_agent.action.executor import ConfirmFn, Executor, default_executor
+from desktop_ai_agent.action.executor import AskClickFn, ConfirmFn, Executor, default_executor
 from desktop_ai_agent.core.chat_client import ChatClient, UsageFn
 from desktop_ai_agent.core.core_router import CoreRouter
 from desktop_ai_agent.orchestrator.agent_loop import EventFn, TaskResult, run_task
@@ -44,6 +44,7 @@ class AgentService:
         options: dict[str, Any] | None = None,
         system_prompt: str | None = SYSTEM_PROMPT,
         router: CoreRouter | None = None,
+        ask_click: AskClickFn | None = None,
     ) -> "AgentService":
         if router is not None:
             client: Any = router
@@ -55,7 +56,7 @@ class AgentService:
                 system=system_prompt or system_prompt_for("local"),
             )
         audit = AuditLog(audit_path) if audit_path else AuditLog()
-        return cls(client, default_executor(confirm=confirm, audit=audit))
+        return cls(client, default_executor(confirm=confirm, audit=audit, ask_click=ask_click))
 
     @classmethod
     def create_with_router(
@@ -64,12 +65,18 @@ class AgentService:
         *,
         confirm: ConfirmFn | None = None,
         audit_path: str | None = "logs/audit.jsonl",
+        ask_click: AskClickFn | None = None,
     ) -> "AgentService":
-        return cls.create(router=router, confirm=confirm, audit_path=audit_path)
+        return cls.create(router=router, confirm=confirm, audit_path=audit_path, ask_click=ask_click)
 
     @property
     def busy(self) -> bool:
         return self._busy
+
+    @property
+    def stopping(self) -> bool:
+        """Has Stop been pressed for the running task?"""
+        return self._stop.is_set()
 
     @property
     def context_limit(self) -> int:
@@ -101,6 +108,7 @@ class AgentService:
         setter = getattr(self.client, "set_selection", None)
         if not callable(setter):
             raise RuntimeError("This agent has no model router")
+        self.executor.pending = None
         return setter(selection_id, reset=True)
 
     def reset(self) -> None:
@@ -108,6 +116,7 @@ class AgentService:
         from desktop_ai_agent.action.tools import page_control, site_map, ui_control, window_control
 
         self.client.clear()
+        self.executor.pending = None
         ui_control.reset()
         window_control.reset()
         page_control.reset()  # cloud OKs for private sites last until New chat

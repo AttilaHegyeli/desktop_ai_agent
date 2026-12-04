@@ -126,8 +126,10 @@ def move_mouse(args: dict[str, Any]) -> dict[str, Any]:
 
 def click(args: dict[str, Any]) -> dict[str, Any]:
     """Pointer onto a listed element's centre, then one click (inside the page for web elements)."""
+    # "approved" is added by the executor after the user's yes; the model cannot pass it.
     return _ui_control.click(
-        args["element"], args.get("button", "left"), args.get("double", False), args.get("request", "")
+        args["element"], args.get("button", "left"), args.get("double", False), args.get("request", ""),
+        args.get("approved"),
     )
 
 
