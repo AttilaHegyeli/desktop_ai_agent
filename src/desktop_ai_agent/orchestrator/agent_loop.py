@@ -6,7 +6,10 @@ hands plans to the executor (action). All safety lives in the executor.
 Stop conditions (so a confused model can't loop forever and burn tokens):
   - model answers without tool calls            -> "done"
   - an ends_turn action (provide_script) succeeds -> "done", text = its output as JSON
-  - user declines a high-risk step              -> "declined"
+  - a result carries "final_reply" (a plain site map) -> "done", text = that reply
+  - user declines a high-risk step or a click   -> "declined"
+  - a risky click must be confirmed in the chat -> "done", text = the question
+A "yes" to that question is run here directly, without a model round.
   - too many consecutive failed rounds          -> "failed"
   - too many rounds overall                     -> "max_rounds"
   - the user pressed Stop                        -> "stopped"
@@ -20,8 +23,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from desktop_ai_agent.action.executor import Executor, StepResult, plan_from_tool_calls
+from desktop_ai_agent.action.confirm import is_confirmation
+from desktop_ai_agent.action.executor import Executor, PendingClick, StepResult, plan_from_tool_calls
 from desktop_ai_agent.core.chat_client import ChatCancelled
+from desktop_ai_agent.core.openrouter_client import OpenRouterError
 from desktop_ai_agent.orchestrator.task_state import TaskState
 
 EventFn = Callable[[str, Any], None]
@@ -168,7 +173,9 @@ def leaked_tool_calls(text: str, registry: Any) -> list[dict[str, Any]]:
 
 
 # Actions that can change what is on screen; mid-task vision refresh only after these.
-_UI_CHANGING = frozenset({"wait", "open_app", "web_open", "click"})
+_UI_CHANGING = frozenset({
+    "wait", "open_app", "web_open", "click", "window_control", "browser_go", "site_map", "scroll",
+})
 
 # Large tool results that go stale: only the newest copy stays in the chat history.
 _SUPERSEDED = {
@@ -183,14 +190,21 @@ _SUPERSEDED = {
 # Follow-up steps the orchestrator runs itself after a plan succeeds, so the model
 # does not spend a whole round asking for them. Keyed by the last UI-changing action.
 # Not open_app/web_open: "open X" is often the whole task, so a list would be wasted.
+# A click or typing on a web page (its result names the "page") lists that page instead
+# of the window in front: the agent's browser may be behind another window.
 _LIST_ACTIVE = {"name": "list_elements", "arguments": {"area": "active"}}
+_LIST_PAGE = {"name": "list_elements", "arguments": {"area": "page"}}
 _FOLLOW_UPS: dict[str, tuple[dict[str, Any], ...]] = {
     "click": (_LIST_ACTIVE,),
     "type_text": (_LIST_ACTIVE,),
+    "browser_go": (_LIST_PAGE,),
+    "scroll": (_LIST_PAGE,),
 }
 
 # Actions after which an earlier element list no longer matches the screen.
-_STALES_ELEMENTS = frozenset({"open_app", "web_open", "click", "type_text"})
+_STALES_ELEMENTS = frozenset({
+    "open_app", "web_open", "click", "type_text", "window_control", "browser_go", "site_map", "scroll",
+})
 
 # When the chat fills this share of the context window, restart it with a handoff note.
 HANDOFF_AT = 0.85
@@ -301,7 +315,9 @@ def _capture_b64(executor: Executor, emit: EventFn) -> str | None:
         return None
 
 
-def follow_up_plan(plan: list[dict[str, Any]], registry: Any) -> list[dict[str, Any]]:
+def follow_up_plan(
+    plan: list[dict[str, Any]], registry: Any, results: list[StepResult] | None = None
+) -> list[dict[str, Any]]:
     """Steps to run automatically after `plan` succeeded, or [] when none are needed."""
     names = [str(step.get("name")) for step in plan]
     last = max((i for i, n in enumerate(names) if n in _FOLLOW_UPS), default=None)
@@ -309,11 +325,34 @@ def follow_up_plan(plan: list[dict[str, Any]], registry: Any) -> list[dict[str, 
         return []
     if "list_elements" in names[last + 1 :]:
         return []  # the model already listed the elements after the change
+    steps = _FOLLOW_UPS[names[last]]
+    if _acted_on_page(results, last):
+        steps = (_LIST_PAGE,)
     return [
         {"name": s["name"], "arguments": dict(s["arguments"])}
-        for s in _FOLLOW_UPS[names[last]]
+        for s in steps
         if s["name"] in registry
     ]
+
+
+def _acted_on_page(results: list[StepResult] | None, index: int) -> bool:
+    """Did step `index` act on a web page? (page results name the "page", desktop ones the "window")"""
+    result = next((r for r in results or [] if r.index == index), None)
+    return result is not None and isinstance(result.output, dict) and "page" in result.output
+
+
+def uses_cloud(client: Any) -> bool:
+    """Does the active model run in the cloud? (CoreRouter says; a plain ChatClient is local)"""
+    return str(getattr(client, "provider", "local") or "local") != "local"
+
+
+def _execute(executor: Executor, state: TaskState, plan: list[dict[str, Any]]) -> list[StepResult]:
+    """Run `plan` with the injected parameters filled in (e.g. list_elements' request).
+
+    The caller keeps the model's own plan for the chat history and the handoff note, so
+    the request text is not repeated there; the executor still validates and logs it.
+    """
+    return executor.run(executor.registry.inject(plan, {"request": state.user_text, "cloud": state.cloud}))
 
 
 def _clip(value: Any, limit: int = 80) -> str:
@@ -447,6 +486,15 @@ def _ends_turn_text(executor: Executor, results: list[StepResult]) -> str | None
     return json.dumps(finals[-1].output, ensure_ascii=False)  # compact, one line
 
 
+def _final_reply_text(results: list[StepResult]) -> str | None:
+    """A result that carries its own reply ("final_reply") ends the turn with it: code
+    wrote the answer, so the model needs no extra round (owner's rule for site maps)."""
+    for r in reversed(results):
+        if r.ok and isinstance(r.output, dict) and isinstance(r.output.get("final_reply"), str):
+            return r.output["final_reply"]
+    return None
+
+
 def _refresh_screen(client: Any, executor: Executor, emit: EventFn) -> None:
     b64 = _capture_b64(executor, emit)
     if b64:
@@ -461,16 +509,17 @@ def _run_follow_ups(
     state: TaskState,
     plan: list[dict[str, Any]],
     emit: EventFn,
+    results: list[StepResult] | None = None,
 ) -> bool:
     """Run the automatic follow-up steps. True when a fresh element list was added."""
     add_calls = getattr(client, "add_auto_tool_calls", None)
-    steps = follow_up_plan(plan, executor.registry) if callable(add_calls) else []
+    steps = follow_up_plan(plan, executor.registry, results) if callable(add_calls) else []
     if not steps:
         return False
     # Recorded as tool calls of the model's last turn, so each result answers a call.
     add_calls([{"function": {"name": s["name"], "arguments": s["arguments"]}} for s in steps])
     emit("follow_up", steps)
-    results = executor.run(steps)
+    results = _execute(executor, state, steps)
     _report_results(client, state, steps, results, emit)
     return any(r.ok and r.name == "list_elements" for r in results)
 
@@ -524,19 +573,45 @@ def handoff_note(state: TaskState) -> str:
     return "\n".join(lines)
 
 
+def _record_handoff(state: TaskState, note: str, emit: EventFn) -> None:
+    state.handoffs += 1
+    state.handoff_mark = len(state.steps)
+    state.added_chars = len(note)
+    emit("handoff", state.handoffs)
+
+
 def _handoff(client: Any, state: TaskState, emit: EventFn) -> None:
     """Restart the chat with a handoff note. All tool calls are answered at this point.
 
     No screenshot is attached: an image would refill much of the space just freed.
     The model can call screenshot itself when it needs to see the screen.
     """
-    client.clear()
     note = handoff_note(state)
+    escalate = getattr(client, "escalate", None)
+    if callable(escalate):
+        info = escalate(note, reason="context")
+        if info:
+            _record_handoff(state, note, emit)
+            emit("model_switch", info)
+            return
+    client.clear()
     client.add_user(note)
-    state.handoffs += 1
-    state.handoff_mark = len(state.steps)
-    state.added_chars = len(note)
-    emit("handoff", state.handoffs)
+    _record_handoff(state, note, emit)
+
+
+def _escalate_on_api_error(client: Any, state: TaskState, emit: EventFn, exc: Exception) -> bool:
+    """Try primary→fallback→local after an OpenRouter failure. True if task can continue."""
+    escalate = getattr(client, "escalate", None)
+    if not callable(escalate):
+        return False
+    note = handoff_note(state)
+    skip_api = bool(getattr(exc, "skip_api_fallback", False))
+    info = escalate(note, reason=f"api_error:{exc}", skip_api_fallback=skip_api)
+    if not info:
+        return False
+    _record_handoff(state, note, emit)
+    emit("model_switch", info)
+    return True
 
 
 def _run_round(
@@ -558,13 +633,23 @@ def _run_round(
     if stop_requested():
         _skip_plan(client, plan)
         return _stopped(client, state.round_no)
-    results: list[StepResult] = executor.run(plan)
+    results = _execute(executor, state, plan)
     _report_results(client, state, plan, results, emit)
 
     had_screenshot = any(r.ok and r.name == "screenshot" for r in results)
     if had_screenshot:
         state.vision = True
     _attach_screenshot_images(client, results)
+
+    asked = next((r for r in results if r.status == "confirm"), None)
+    if asked is not None:
+        # Code writes the question, so it names the real element and costs no model round.
+        text = f"{asked.output} Reply yes to confirm."
+        emit("final", text)
+        return TaskResult("done", text, state.round_no)
+
+    if stop_requested() and any(r.status == "declined" for r in results):
+        return _stopped(client, state.round_no)  # Stop closed the question
 
     if any(r.status == "declined" for r in results):
         return TaskResult(
@@ -574,6 +659,8 @@ def _run_round(
     if len(results) == len(plan) and all(r.ok for r in results):
         # Stop on an ends_turn action instead of asking the model to comment on it again.
         text = _ends_turn_text(executor, results)
+        if text is None:
+            text = _final_reply_text(results)
         if text is not None:
             emit("final", text)
             return TaskResult("done", text, state.round_no)
@@ -581,7 +668,7 @@ def _run_round(
         listed = (
             auto_follow_up
             and not stop_requested()
-            and _run_follow_ups(client, executor, state, plan, emit)
+            and _run_follow_ups(client, executor, state, plan, emit, results)
         )
         # Mid-task refresh only while this task is already using vision, the plan did
         # not just capture, a UI-changing action ran, and no fresh element list came.
@@ -600,6 +687,22 @@ def _run_round(
     return None
 
 
+def _run_confirmed(
+    client: Any, executor: Executor, pending: PendingClick, user_text: str, emit: EventFn
+) -> TaskResult:
+    """The user said yes in the chat: click now. No model round, no tokens."""
+    r = executor.run_pending(pending)
+    emit("result", r)
+    name = pending.need.name
+    if r.ok:
+        status, text = "done", f'Clicked "{name}".'
+    else:
+        status, text = "failed", f'"{name}" was not clicked: {r.error}'
+    client.add_user(f"{user_text}\n[The app handled this itself. {text}]")  # for later requests
+    emit("final", text)
+    return TaskResult(status, text, 0)
+
+
 def run_task(
     client: Any,  # core.chat_client.ChatClient (anything with add_user/chat/add_tool_result)
     executor: Executor,
@@ -616,11 +719,15 @@ def run_task(
 ) -> TaskResult:
     emit: EventFn = on_event or (lambda kind, data: None)
     stop_requested: StopFn = should_stop or (lambda: False)
+    pending = executor.take_pending()  # any other message than "yes" cancels it
+    if pending is not None and is_confirmation(user_text) and not stop_requested():
+        return _run_confirmed(client, executor, pending, user_text, emit)
     state = _start_task(client, executor, user_text, images, auto_screenshot, emit)
     tools = executor.registry.to_tools()  # what the model sees == what we enforce
 
     for round_no in range(1, max_rounds + 1):
         state.round_no = round_no
+        state.cloud = uses_cloud(client)  # can change mid-task (fallback to the local model)
         if stop_requested():
             return _stopped(client, round_no - 1)
         if _needs_handoff(client, state, handoff_at):
@@ -629,6 +736,12 @@ def run_task(
             turn = client.chat(tools=tools)
         except ChatCancelled:
             return _stopped(client, round_no)
+        except OpenRouterError as exc:
+            if getattr(exc, "retriable", False) and _escalate_on_api_error(
+                client, state, emit, exc
+            ):
+                continue
+            return TaskResult("failed", f"Core AI error: {exc}", round_no)
         state.added_chars = 0  # the reply's token count now covers everything sent
         _recover_leaked_calls(client, executor, turn, emit)
         if _should_nudge(state, turn):

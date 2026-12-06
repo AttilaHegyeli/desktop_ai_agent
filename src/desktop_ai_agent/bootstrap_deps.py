@@ -11,11 +11,12 @@ import sys
 from collections.abc import Callable
 
 # Keep in sync with [project] dependencies + runtime extras in pyproject.toml
-# (voice, screenshot, ui, tts). Dev/pytest stays optional and is not auto-installed.
+# (voice, screenshot, ui, tts, camera). Dev/pytest stays optional and is not auto-installed.
 RUNTIME_PACKAGES: tuple[str, ...] = (
     "Pillow>=10.0",
     "pymupdf>=1.24",
     "ddgs>=9.0",
+    "playwright>=1.65",  # drives the agent's own browser; built and tested on 1.65
     "faster-whisper>=1.0",
     "sounddevice>=0.4",
     "numpy>=1.26",
@@ -24,6 +25,9 @@ RUNTIME_PACKAGES: tuple[str, ...] = (
     "pyttsx3>=2.90",
     "edge-tts>=6.1",
     "pygame>=2.5",
+    "opencv-python-headless>=4.8",
+    "mediapipe>=0.10",
+    "segno>=1.6",
 )
 
 LogFn = Callable[[str], None]

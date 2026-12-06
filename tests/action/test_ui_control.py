@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from desktop_ai_agent.action import executor as executor_mod
-from desktop_ai_agent.action.tools import ui_control
+from desktop_ai_agent.action.tools import page_control, ui_control
+from desktop_ai_agent.input.page_elements import PageElement
 from desktop_ai_agent.input.ui_elements import UiElement
 
 EDGE, TASKBAR, DESKTOP = 100, 200, 300
@@ -31,6 +32,8 @@ class Case(unittest.TestCase):
         self.now = 1000.0
         self.cursor = []
         self.foreground = (EDGE, "Chrome_WidgetWin_1")
+        self.z = [TASKBAR, EDGE, DESKTOP]  # window stack, front first
+        self.z_calls = 0
         self.scans = 0
         self.pointer = (900, 500)  # where the user's mouse is before we act
         self.clicks = []
@@ -43,6 +46,7 @@ class Case(unittest.TestCase):
         patches = [
             mock.patch.object(ui_control, "_scan", side_effect=scan),
             mock.patch.object(ui_control, "_foreground", side_effect=lambda: self.foreground),
+            mock.patch.object(ui_control, "_z_order", side_effect=self.read_z),
             mock.patch.object(ui_control, "_monitors", side_effect=lambda: [MONITOR]),
             mock.patch.object(ui_control, "_now", side_effect=lambda: self.now),
             mock.patch.object(ui_control, "_set_cursor", side_effect=lambda x, y: self.cursor.append((x, y))),
@@ -57,18 +61,89 @@ class Case(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def read_z(self):
+        self.z_calls += 1
+        return list(self.z)
+
+
+class TestWindowOrder(Case):
+    def headers(self, result):
+        return [ln for ln in result["elements"].splitlines() if ln.startswith("[")]
+
+    def test_all_lists_the_front_window_first(self):
+        self.z = [EDGE, DESKTOP, TASKBAR]
+        result = ui_control.list_elements("all")
+        self.assertEqual(self.headers(result), ["[New tab - Microsoft Edge]", "[desktop]", "[taskbar]"])
+
+    def test_the_request_still_beats_window_order(self):
+        self.z = [EDGE, DESKTOP, TASKBAR]
+        result = ui_control.list_elements("all", request="recycle bin")
+        self.assertEqual(result["elements"].splitlines()[:2], ["[desktop]", '5: ListItem "Recycle Bin" (top-left)'])
+        self.assertEqual(self.headers(result)[1:], ["[New tab - Microsoft Edge]", "[taskbar]"])  # ties: front first
+
+    def test_the_front_window_fills_the_cut_first(self):
+        self.screen = [UiElement(i, f"Icon {i}", "ListItem", "desktop", 0, i, 10, i + 10, DESKTOP) for i in range(1, 80)]
+        self.screen.append(UiElement(500, "New Tab", "Button", "New tab - Microsoft Edge", 300, 0, 340, 30, EDGE))
+        self.z = [EDGE, DESKTOP]
+        self.assertEqual(ui_control.list_elements("all")["elements"].splitlines()[1], '500: Button "New Tab" (top-left)')
+
+    def test_unknown_windows_go_last_and_no_order_keeps_screen_order(self):
+        edge = [e for e in SCREEN if e.hwnd == EDGE]
+        self.assertEqual(ui_control.by_window_order(SCREEN, [EDGE]), edge + [e for e in SCREEN if e.hwnd != EDGE])
+        self.assertEqual(ui_control.by_window_order(SCREEN, []), SCREEN)
+
+    def test_only_area_all_reads_the_window_stack(self):
+        for area in ("active", "taskbar", "desktop"):
+            ui_control.list_elements(area)
+        self.assertEqual(self.z_calls, 0)
+        ui_control.list_elements("all")
+        self.assertEqual(self.z_calls, 1)
+
 
 class TestListElements(Case):
     def test_active_window_only(self):
         result = ui_control.list_elements("active")
         self.assertEqual(result["count"], 1)  # the unnamed Edge button is not listed
-        self.assertEqual(result["elements"], '3: Button "New Tab" (New tab - Microsoft Edge, top-left)')
+        self.assertEqual(result["elements"], '3: Button "New Tab" (top-left)')
 
     def test_desktop_in_front_means_desktop_icons(self):
         self.foreground = (999, "WorkerW")
         result = ui_control.list_elements()
-        self.assertIn('5: ListItem "Recycle Bin" (desktop, top-left)', result["elements"])
-        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["elements"], '5: ListItem "Recycle Bin" (top-left)')
+        self.assertEqual((result["count"], result["window"]), (1, "desktop"))
+
+    def test_the_active_window_is_named_once_and_before_the_list(self):
+        self.screen += [UiElement(i, f"Tab {i}", "TabItem", "New tab - Microsoft Edge", i * 10, 0, i * 10 + 8, 30, EDGE)
+                        for i in range(10, 40)]
+        result = ui_control.list_elements("active")
+        self.assertEqual(result["count"], 31)
+        self.assertEqual(list(result), ["area", "window", "count", "elements"])
+        self.assertEqual(json.dumps(result).count("New tab - Microsoft Edge"), 1)
+
+    def test_taskbar_lines_do_not_repeat_the_area(self):
+        result = ui_control.list_elements("taskbar")
+        self.assertEqual(result["elements"].splitlines(),
+                         ['1: Button "Start" (bottom-left)', '2: Button "Headphones: 43%" (bottom-right)'])
+        self.assertEqual(json.dumps(result).count("taskbar"), 1)  # only the area field
+
+    def test_all_groups_elements_under_one_header_per_window(self):
+        result = ui_control.list_elements("all")
+        self.assertEqual(result["elements"].splitlines(), [
+            "[taskbar]",
+            '1: Button "Start" (bottom-left)',
+            '2: Button "Headphones: 43%" (bottom-right)',
+            "[New tab - Microsoft Edge]",
+            '3: Button "New Tab" (top-left)',
+            "[desktop]",
+            '5: ListItem "Recycle Bin" (top-left)',
+        ])
+        self.assertEqual(result["count"], 4)  # headers are not counted
+        self.assertNotIn("window", result)
+
+    def test_numbers_from_a_grouped_list_still_work(self):
+        ui_control.list_elements("all")
+        ui_control.move_mouse(5)
+        self.assertEqual(self.cursor, [(38, 40)])
 
     def test_taskbar_desktop_and_all(self):
         self.assertEqual(ui_control.list_elements("taskbar")["count"], 2)
@@ -87,6 +162,28 @@ class TestListElements(Case):
         result = ui_control.list_elements("desktop")
         self.assertEqual(result["count"], ui_control.MAX_LISTED)
         self.assertIn("narrower area", result["note"])
+
+    def test_a_match_far_down_is_moved_before_the_cut(self):
+        self.screen = [UiElement(i, f"Track {i}", "ListItem", "Spotify", 0, i, 10, i + 10, EDGE)
+                       for i in range(1, 140)]
+        self.screen.insert(99, UiElement(500, "Liked Songs", "ListItem", "Spotify", 0, 99, 10, 109, EDGE))
+        self.assertNotIn("Liked Songs", ui_control.list_elements("active")["elements"])  # cut off without it
+        result = ui_control.list_elements("active", request="play my liked songs")
+        self.assertEqual(result["elements"].splitlines()[0], '500: ListItem "Liked Songs" (top-left)')
+        self.assertEqual(result["count"], ui_control.MAX_LISTED)
+        ui_control.move_mouse(500)  # its number works
+        self.assertEqual(len(self.cursor), 1)
+
+    def test_no_match_keeps_screen_order(self):
+        self.assertEqual(ui_control.list_elements("taskbar", request="the heart playlist")["elements"],
+                         ui_control.list_elements("taskbar")["elements"])
+
+    def test_through_the_executor_with_the_injected_request(self):
+        ex = executor_mod.default_executor()
+        plan = ex.registry.inject([{"name": "list_elements", "arguments": {"area": "taskbar"}}],
+                                  {"request": "volume headphones"})
+        (r,) = ex.run(plan)
+        self.assertEqual(r.output["elements"].splitlines()[0], '2: Button "Headphones: 43%" (bottom-right)')
 
     def test_unknown_area(self):
         with self.assertRaisesRegex(ValueError, "area must be one of"):
@@ -407,5 +504,137 @@ class TestWiring(Case):
         self.assertIn("Call list_elements first", json.loads(r.to_message())["error"])
 
 
+
+PAGE = [
+    PageElement(1, "Search", "ComboBox", "combobox", "e3", page_key=1),
+    PageElement(2, "lofi hip hop radio", "Hyperlink", "link", "e6", page_key=1, where="below"),
+    PageElement(3, "Accept all", "Button", "button", "e9", page_key=1),
+    PageElement(4, "Post", "Button", "button", "e10", page_key=1),
+]
+
+
+class TestWebPages(Case):
+    """Web pages go through the same tools; page_control (the browser side) is faked."""
+
+    def setUp(self):
+        super().setUp()
+        self.kind = None  # what _browser_kind says about the window in front
+        self.page_calls = []
+        self.code_checks = []  # check_code of each page click
+        self.handover_ok = True
+
+        def list_page(request, cloud, handover_hwnd, strict):
+            self.page_calls.append(("list", request, cloud, handover_hwnd, strict))
+            if handover_hwnd and strict and not self.handover_ok:
+                raise page_control.HandOverFailed("no web page")
+            return list(PAGE), {"area": "page", "page": "YouTube", "count": len(PAGE), "elements": "..."}
+
+        def click_page(el, button, double, check_code=True, name_word="", approved=None):
+            if name_word:  # the real one asks the user (tests/action/test_confirm.py)
+                raise PermissionError(f"'{el.name}' looks risky ('{name_word}')")
+            self.code_checks.append(check_code)
+            self.page_calls.append(("click", el.ref, button, double))
+            return {"clicked": el.name, "page": "YouTube"}
+
+        patches = [
+            mock.patch.object(ui_control, "_browser_kind", side_effect=lambda hwnd: self.kind),
+            mock.patch.object(ui_control, "_list_page", side_effect=list_page),
+            mock.patch.object(page_control, "click", side_effect=click_page),
+            mock.patch.object(page_control, "type_into", side_effect=lambda el, text, submit: (
+                self.page_calls.append(("type", el.ref, text, submit)) or {"typed_into": el.name, "page": "YouTube"})),
+            mock.patch.object(page_control, "highlight", side_effect=lambda el: (
+                self.page_calls.append(("highlight", el.ref)) or {"highlighted": el.name})),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_agent_browser_in_front_lists_the_page(self):
+        self.kind = "agent"
+        result = ui_control.list_elements("active", request="play lofi", cloud=True)
+        self.assertEqual(result["area"], "page")
+        self.assertEqual(self.page_calls, [("list", "play lofi", True, None, False)])
+        self.assertEqual(self.scans, 0)  # no desktop scan
+
+    def test_area_page_works_whatever_is_in_front(self):
+        result = ui_control.list_elements("page")
+        self.assertEqual(result["area"], "page")
+
+    def test_page_clicks_check_the_page_code_except_answered_cookie_buttons(self):
+        ui_control.list_elements("page")
+        ui_control.click(1)
+        self.assertEqual(self.code_checks, [True])
+
+    def test_users_browser_is_handed_over(self):
+        self.kind = "user"
+        ui_control.list_elements("active")
+        self.assertEqual(self.page_calls, [("list", "", False, EDGE, True)])
+        self.assertEqual(ui_control.user_browser_in_front(), EDGE)
+
+    def test_users_browser_without_a_web_page_lists_the_window(self):
+        self.kind, self.handover_ok = "user", False
+        result = ui_control.list_elements("active")
+        self.assertEqual(result["window"], "New tab - Microsoft Edge")
+        self.assertEqual(self.scans, 1)
+
+    def test_one_list_at_a_time(self):
+        ui_control.list_elements("taskbar")
+        ui_control.list_elements("page")
+        with self.assertRaisesRegex(LookupError, "not in the latest list"):
+            ui_control.click(5)  # the desktop list's numbers are gone
+        ui_control.click(2)
+        self.assertEqual(self.page_calls[-1], ("click", "e6", "left", False))
+        self.assertEqual(self.clicks, [])  # no real mouse click
+        self.assertEqual(self.cursor, [])
+        self.now += 2  # past the click rate limit
+        with self.assertRaisesRegex(LookupError, "cleared by your last click"):
+            ui_control.click(2)
+
+    def test_page_click_keeps_the_safety_rules(self):
+        ui_control.list_elements("page")
+        with self.assertRaisesRegex(PermissionError, "looks risky .'Post'"):
+            ui_control.click(4)
+        with self.assertRaisesRegex(PermissionError, "cookie"):
+            ui_control.click(3, request="open youtube")
+        self.now += 2
+        ui_control.click(3, request="yes, accept")
+        self.assertEqual(self.page_calls[-1][:2], ("click", "e9"))
+
+    def test_type_text_on_a_page(self):
+        ui_control.list_elements("page")
+        ui_control.type_text(1, "lofi", submit=True)
+        self.assertEqual(self.page_calls[-1], ("type", "e3", "lofi", True))
+        self.assertEqual(self.pasted, [])
+
+    def test_type_text_refuses_non_fields_and_desktop_submit(self):
+        ui_control.list_elements("page")
+        with self.assertRaisesRegex(ValueError, "not an input field"):
+            ui_control.type_text(2, "x")
+        ui_control.list_elements("taskbar")
+        with self.assertRaisesRegex(ValueError, "only in search fields on web pages"):
+            ui_control.type_text(1, "x", submit=True)
+
+    def test_move_mouse_highlights_on_a_page(self):
+        ui_control.list_elements("page")
+        self.assertEqual(ui_control.move_mouse(2), {"highlighted": "lofi hip hop radio"})
+        self.assertEqual(self.cursor, [])
+
+    def test_web_risky_words(self):
+        for name in ("Turn in", "Hand in", "Unsubmit", "Submit", "Post", "Publish", "Merge pull request", "Comment"):
+            with self.subTest(name=name):
+                self.assertIsNotNone(ui_control.risky_word(name))
+        for name in ("Posts", "Comments", "Postcode", "Submitted work"):
+            with self.subTest(name=name):
+                self.assertIsNone(ui_control.risky_word(name))
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRiskyNamesOnWebPages(unittest.TestCase):
+    def test_a_comment_placeholder_only_opens_the_box(self):
+        self.assertIsNone(ui_control.risky_word("Add a comment\u2026", web=True))
+        self.assertIsNone(ui_control.risky_word("Add a comment...", web=True))
+        self.assertEqual(ui_control.risky_word("Add a comment\u2026"), "comment")  # desktop: unchanged
+        self.assertEqual(ui_control.risky_word("Comment", web=True), "Comment")
+        self.assertEqual(ui_control.risky_word("Delete comment...", web=True), "Delete")

@@ -12,6 +12,7 @@ dependencies = [
     "Pillow>=10.0",
     "pymupdf>=1.24",
     "ddgs>=9.0",
+    "playwright>=1.65",
 ]
 
 [project.optional-dependencies]
@@ -19,7 +20,10 @@ voice = ["faster-whisper>=1.0", "sounddevice>=0.4", "numpy>=1.26"]
 screenshot = ["mss>=9.0"]
 ui = ["comtypes>=1.4"]
 tts = ["pyttsx3>=2.90", "edge-tts>=6.1", "pygame>=2.5"]
+camera = ["opencv-python-headless>=4.8", "mediapipe>=0.10", "numpy>=1.26"]
+remote = ["segno>=1.6"]
 dev = ["pytest>=8.0"]
+docs = ["markdown>=3.5"]  # scripts/generate_docs_pdf.py
 
 [project.scripts]
 desktop-ai-agent = "desktop_ai_agent.main:main"
